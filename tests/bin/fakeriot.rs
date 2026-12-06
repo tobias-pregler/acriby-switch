@@ -7,6 +7,8 @@
 //!   Riot Client.exe         shows a sign-in window whose UI Automation tree matches the real
 //!                           client's (ids `username`, `password`, `remember-me`, and a button of
 //!                           class `icon-button`), and records what was submitted.
+//!   steam.exe               records its arguments; `-shutdown` then exits, anything else stays
+//!                           running as a window, like Steam in the tray.
 //!   anything else           a game: a window that records it was asked to close, then closes.
 //!
 //! It writes to the folder in FAKERIOT_RECORD. FAKERIOT_MODE `plain` shows an unmasked password
@@ -51,6 +53,13 @@ fn main() {
             let _ = child.wait();
         }
         return;
+    }
+    if name.eq_ignore_ascii_case("steam.exe") {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        record("steam.txt", &args.join(" "));
+        if args.iter().any(|a| a == "-shutdown") {
+            return;
+        }
     }
     let client = name.eq_ignore_ascii_case("Riot Client.exe");
     if client && std::env::var("FAKERIOT_MODE").as_deref() == Ok("slow") {

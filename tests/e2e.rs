@@ -209,6 +209,11 @@ impl Harness {
         Store::with_prefix(&format!("AcribySwitchTest-{}:", self.name))
     }
 
+    /// Another launcher's accounts ("Steam", "Epic").
+    fn store_for(&self, tag: &str) -> Store {
+        Store::with_prefix(&format!("AcribySwitchTest-{}-{tag}:", self.name))
+    }
+
     fn add_account(&self, nickname: &str, username: &str, password: &str) {
         self.store().save(nickname, username, &Secret::new(password.encode_utf16().collect())).unwrap();
     }
@@ -279,6 +284,13 @@ impl Harness {
     fn spawn(&self, exe: &Path, args: &[&str]) -> Child {
         let env: Vec<(&str, &str)> = self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         self.desktop.spawn(exe, args, &env).unwrap()
+    }
+
+    /// Starts the app again, which opens the running copy's panel.
+    fn reopen(&self) {
+        let second = self.spawn(Path::new(APP), &[]);
+        assert!(second.wait(Duration::from_secs(10)));
+        assert!(wait(10, || self.panel_open()), "the panel didn't open again");
     }
 
     /// Starts the app (with `--open`, the panel shows at once).
@@ -500,9 +512,10 @@ impl Drop for Harness {
                 acriby_switch::procs::close(&[p], Duration::ZERO);
             }
         }
-        let store = self.store();
-        for a in store.list() {
-            let _ = store.delete(&a.nickname);
+        for store in [self.store(), self.store_for("Steam"), self.store_for("Epic")] {
+            for a in store.list() {
+                let _ = store.delete(&a.nickname);
+            }
         }
         unsafe {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(self.reg_key()));
@@ -1094,4 +1107,129 @@ fn a_second_start_opens_the_running_copy() {
     assert!(second.wait(Duration::from_secs(10)));
     assert_eq!(second.exit_code(), Some(0));
     assert!(wait(10, || h.panel_open()));
+}
+
+// ---- Steam -----------------------------------------------------------------------------------
+
+const LOGIN_USERS: &str = "\"users\"\n{\n\t\"76561190000000001\"\n\t{\n\t\t\"AccountName\"\t\t\"main_acc\"\n\t\t\"PersonaName\"\t\t\"Main\"\n\t\t\"RememberPassword\"\t\t\"1\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t}\n\t\"76561190000000002\"\n\t{\n\t\t\"AccountName\"\t\t\"alt_acc\"\n\t\t\"PersonaName\"\t\t\"Alt\"\n\t\t\"RememberPassword\"\t\t\"1\"\n\t\t\"MostRecent\"\t\t\"0\"\n\t}\n}\n";
+
+#[test]
+fn imports_steam_accounts_and_switches_steam_to_one() {
+    let mut h = Harness::new("steam");
+    // Steam, as its registry key and folder describe it, running, with a game from its library.
+    let steam = h.root.join("Steam");
+    copy(FAKE, &steam.join("steam.exe"));
+    std::fs::create_dir_all(steam.join("config")).unwrap();
+    std::fs::write(steam.join(r"config\loginusers.vdf"), LOGIN_USERS).unwrap();
+    let game = steam.join(r"steamapps\common\Fake Game");
+    copy(FAKE, &game.join("FakeGame.exe"));
+    let key = format!(r"{}\Valve\Steam", h.reg_key());
+    acriby_switch::prefs::set_string_at(&key, "SteamPath", &steam.display().to_string().replace('\\', "/"));
+    let _steam_running = h.spawn(&steam.join("steam.exe"), &[]);
+    let _game_running = h.spawn(&game.join("FakeGame.exe"), &[]);
+    assert!(wait(10, || h.record("steam.txt").lines().count() == 1), "the stand-in Steam didn't start");
+
+    h.launch(&["--open"]);
+    assert!(wait(5, || h.has("Import 2 Steam accounts")), "{:?}", h.names());
+    h.press("Import 2 Steam accounts");
+    assert!(wait(5, || h.has("Sign in to Alt (Steam)") && h.has("Sign in to Main (Steam)")), "{:?}", h.names());
+    assert!(!h.has("Import 2 Steam accounts"), "imported accounts are offered again");
+    assert_eq!(h.store_for("Steam").username("Alt").as_deref(), Some("alt_acc"));
+
+    h.press("Sign in to Alt (Steam)");
+    assert!(wait(5, || !h.panel_open()), "the flyout closes while switching");
+    // The game is closed, Steam is asked to shut down, then started again for the chosen account.
+    assert!(wait(30, || h.record("steam.txt").lines().count() >= 3), "steam: {:?}", h.record("steam.txt"));
+    assert_eq!(h.record("steam.txt").lines().collect::<Vec<_>>(), ["", "-shutdown", ""]);
+    assert!(h.record("closed.txt").contains("FakeGame.exe"), "the game wasn't closed: {:?}", h.record("closed.txt"));
+    assert_eq!(h.get(&key, "AutoLoginUser").as_deref(), Some("alt_acc"));
+    assert_eq!(h.get(&key, "RememberPassword").as_deref(), Some("1"));
+    let users = acriby_switch::steam::users_in(&std::fs::read_to_string(steam.join(r"config\loginusers.vdf")).unwrap());
+    assert_eq!(users.len(), 2, "an account went missing from Steam's list");
+    let vdf = std::fs::read_to_string(steam.join(r"config\loginusers.vdf")).unwrap();
+    let doc = acriby_switch::steam::vdf::parse(&vdf).unwrap();
+    let users = acriby_switch::steam::vdf::get(&doc, "users").unwrap();
+    let most_recent = |id: &str| users.get(id).and_then(|u| u.get("MostRecent")).and_then(|v| v.str()).map(String::from);
+    assert_eq!(most_recent("76561190000000001").as_deref(), Some("0"));
+    assert_eq!(most_recent("76561190000000002").as_deref(), Some("1"));
+    assert!(wait(10, || h.setting("LastSteamAccount").as_deref() == Some("Alt")));
+    // Riot's last-used account is its own.
+    assert_eq!(h.setting("LastAccount"), None);
+}
+
+// ---- Epic Games ------------------------------------------------------------------------------
+
+#[test]
+fn saves_epic_sign_ins_and_switches_between_them() {
+    let mut h = Harness::new("epic");
+    let launcher = h.root.join("EpicGamesLauncher");
+    let data = h.root.join("data");
+    h.set_env("ACRIBY_EPIC_DATA", &launcher.display().to_string());
+    h.set_env("ACRIBY_DATA_DIR", &data.display().to_string());
+    let ini = launcher.join(r"Saved\Config\Windows\GameUserSettings.ini");
+    std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+    let ids = format!(r"{}\Epic Games\Unreal Engine\Identifiers", h.reg_key());
+    let sign_in = |token: &str, id: &str| {
+        std::fs::write(&ini, format!("[RememberMe]\nEnable=True\nData={token}\n")).unwrap();
+        acriby_switch::prefs::set_string_at(&ids, "AccountId", id);
+    };
+    let add = |h: &Harness, nickname: &str| {
+        h.press("Add account");
+        assert!(wait(5, || h.has("Launcher: Epic Games")), "{:?}", h.names());
+        h.press("Launcher: Epic Games");
+        assert!(wait(5, || !h.has("Riot username")), "{:?}", h.names());
+        h.type_into(0, nickname);
+        h.press("Save");
+        assert!(wait(5, || h.has(&format!("Sign in to {nickname} (Epic Games)"))), "{:?} {:?}", h.names(), h.status());
+    };
+
+    // Not signed in: nothing to save.
+    std::fs::write(&ini, "[RememberMe]\nEnable=False\nData=\n").unwrap();
+    h.launch(&["--open"]);
+    h.press("Add account");
+    assert!(wait(5, || h.has("Launcher: Epic Games")));
+    h.press("Launcher: Epic Games");
+    h.type_into(0, "Nobody");
+    h.press("Save");
+    assert!(wait(5, || h.status().contains("isn\u{2019}t signed in")), "status: {:?}", h.status());
+    h.key(0x1B);
+    assert!(wait(5, || h.view().as_deref() == Some("Acriby Switch")));
+
+    sign_in("token-one", "aaaa1111");
+    add(&h, "One");
+    sign_in("token-two", "bbbb2222");
+    add(&h, "Two");
+    // The same Epic account can't be saved twice.
+    h.press("Add account");
+    assert!(wait(5, || h.has("Launcher: Epic Games")));
+    h.press("Launcher: Epic Games");
+    h.type_into(0, "Two again");
+    h.press("Save");
+    assert!(wait(5, || h.status().contains("already saved")), "status: {:?}", h.status());
+    h.key(0x1B);
+    assert!(wait(5, || h.view().as_deref() == Some("Acriby Switch")));
+
+    // Saved copies are encrypted.
+    let copy = std::fs::read(data.join(r"Epic\aaaa1111\0.bin")).unwrap();
+    assert!(!String::from_utf8_lossy(&copy).contains("token-one"), "the saved sign-in isn't encrypted");
+
+    // The launcher renews Two's sign-in; switching to One keeps that renewal for Two.
+    std::fs::write(&ini, "[RememberMe]\nEnable=True\nData=token-two-renewed\n").unwrap();
+    h.press("Sign in to One (Epic Games)");
+    assert!(wait(20, || std::fs::read_to_string(&ini).unwrap_or_default().contains("Data=token-one")));
+    assert_eq!(h.get(&ids, "AccountId").as_deref(), Some("aaaa1111"));
+    assert!(wait(10, || h.setting("LastEpicAccount").as_deref() == Some("One")));
+    h.reopen();
+    h.press("Sign in to Two (Epic Games)");
+    assert!(wait(20, || std::fs::read_to_string(&ini).unwrap_or_default().contains("Data=token-two-renewed")));
+    assert_eq!(h.get(&ids, "AccountId").as_deref(), Some("bbbb2222"));
+
+    // Removing an account removes its saved sign-in too.
+    h.reopen();
+    h.press("Edit One (Epic Games)");
+    assert!(wait(5, || h.has("Remove \u{201C}One\u{201D}")));
+    h.press("Remove \u{201C}One\u{201D}");
+    h.press("Click again to remove \u{201C}One\u{201D}");
+    assert!(wait(5, || !h.has("Sign in to One (Epic Games)")));
+    assert!(!data.join(r"Epic\aaaa1111").exists(), "the removed account's sign-in was kept");
 }
