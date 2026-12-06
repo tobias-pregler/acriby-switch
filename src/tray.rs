@@ -34,7 +34,7 @@ fn nid(app: &App) -> NOTIFYICONDATAW {
 
 fn tip(app: &App) -> String {
     match &app.ui.busy {
-        Some(n) => format!("Acriby Switch \u{00B7} signing in to {n}\u{2026}"),
+        Some((_, n)) => format!("Acriby Switch \u{00B7} signing in to {n}\u{2026}"),
         None => "Acriby Switch".to_string(),
     }
 }

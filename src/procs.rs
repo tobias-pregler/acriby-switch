@@ -163,3 +163,35 @@ pub fn close(procs: &[Process], grace: Duration) -> bool {
     }
     wait_all(procs, Duration::from_secs(10))
 }
+
+/// A running game and its processes, held open.
+pub struct Running {
+    pub name: String,
+    pub procs: Vec<Process>,
+}
+
+/// Groups processes under their game's name, keeping the order names were first seen.
+pub fn group(found: impl IntoIterator<Item = (String, Process)>) -> Vec<Running> {
+    let mut out: Vec<Running> = Vec::new();
+    for (name, p) in found {
+        match out.iter_mut().find(|r| r.name == name) {
+            Some(r) => r.procs.push(p),
+            None => out.push(Running { name, procs: vec![p] }),
+        }
+    }
+    out
+}
+
+/// The first folder below `dir` that `image` lies in (`C:\lib\common\Game\bin\game.exe` with
+/// `dir` = `C:\lib\common` gives `Game`).
+pub fn folder_below(dir: &Path, image: &Path) -> Option<String> {
+    let d = dir.to_string_lossy();
+    let d = d.trim_end_matches('\\');
+    let i = image.to_string_lossy();
+    if !i.to_lowercase().starts_with(&d.to_lowercase()) {
+        return None;
+    }
+    let tail = i.get(d.len()..)?.strip_prefix('\\')?;
+    let (first, more) = tail.split_once('\\')?;
+    (!first.is_empty() && !more.is_empty()).then(|| first.to_string())
+}

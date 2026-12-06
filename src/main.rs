@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use acriby_switch::creds::Store;
+use acriby_switch::platform::Platform;
 use acriby_switch::{install, prefs, profile, riot, switch, update};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -71,6 +71,7 @@ const T_RESTART: usize = 6;
 
 /// Result of a switch, sent from the worker thread to the window.
 struct Switched {
+    platform: Platform,
     nickname: String,
     result: Result<(), String>,
 }
@@ -191,7 +192,6 @@ pub struct App {
     theme: Theme,
     taskbar_light: bool,
     ui: Ui,
-    store: Store,
     /// The tray icon's centre, which the flyout opens beside.
     anchor: POINT,
     accessible: accessibility::Announcements,
@@ -266,11 +266,11 @@ fn deliver(main: usize, done: Done) {
 
 // ---- Actions --------------------------------------------------------------------------------
 
-fn start_switch(app: &mut App, nickname: String) {
+fn start_switch(app: &mut App, platform: Platform, nickname: String) {
     if app.ui.busy.is_some() {
         return;
     }
-    app.ui.busy = Some(nickname.clone());
+    app.ui.busy = Some((platform, nickname.clone()));
     flyout::hide(app);
     tray::set_tip(app);
     let main = app.main.0 as usize;
@@ -278,11 +278,11 @@ fn start_switch(app: &mut App, nickname: String) {
     std::thread::spawn(move || {
         let result = unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let r = switch::run(&Store::default(), &nickname, launch.as_deref());
+            let r = switch::run(platform, &nickname, launch.as_deref());
             CoUninitialize();
             r
         };
-        deliver(main, Done::Switched(Switched { nickname, result }));
+        deliver(main, Done::Switched(Switched { platform, nickname, result }));
     });
 }
 
@@ -290,8 +290,8 @@ fn on_switched(app: &mut App, done: Switched) {
     app.ui.busy = None;
     match done.result {
         Ok(()) => {
-            prefs::set_string(prefs::LAST_ACCOUNT, &done.nickname);
-            app.ui.last = Some(done.nickname);
+            prefs::set_string(done.platform.last_pref(), &done.nickname);
+            app.ui.last[done.platform.index()] = Some(done.nickname);
         }
         Err(e) => {
             tray::balloon(app, &format!("Couldn't sign in to {}", done.nickname), &e, true);
@@ -455,40 +455,48 @@ fn act(app: &mut App, a: Act) {
     }
     match a {
         Act::Switch(i) => {
-            let Some(name) = app.ui.accounts.get(i).map(|a| a.nickname.clone()) else { return };
+            let Some((platform, name)) = app.ui.accounts.get(i).map(|a| (a.platform, a.nickname.clone())) else {
+                return;
+            };
             if app.ui.busy.is_some() {
                 return;
             }
             if app.ui.ask {
-                let running = switch::running_games();
+                let running = switch::running_games(platform);
                 if !running.is_empty() {
                     let (games, count) = (switch::names(&running), running.len());
-                    app.ui.view = View::Confirm { nickname: name, games, count };
+                    app.ui.view = View::Confirm { platform, nickname: name, games, count };
                     app.ui.error = None;
                     app.ui.focus = app.ui.keyboard.then_some(Act::Confirm);
                     flyout::refresh(app);
                     return;
                 }
             }
-            start_switch(app, name);
+            start_switch(app, platform, name);
         }
         Act::Confirm => {
             // The view stays as it is while the flyout fades out.
-            if let View::Confirm { nickname, .. } = &app.ui.view {
-                let name = nickname.clone();
-                start_switch(app, name);
+            if let View::Confirm { platform, nickname, .. } = &app.ui.view {
+                let (platform, name) = (*platform, nickname.clone());
+                start_switch(app, platform, name);
             }
         }
         Act::Cancel | Act::Back => match app.ui.view {
             View::Form(_) => form::close(app),
             _ => back_to_main(app),
         },
-        Act::Add => form::open(app, None),
+        Act::Add => form::open(app, Platform::Riot, None),
         Act::Edit(i) => {
-            if let Some(name) = app.ui.accounts.get(i).map(|a| a.nickname.clone()) {
-                form::open(app, Some(name));
+            if let Some((platform, name)) = app.ui.accounts.get(i).map(|a| (a.platform, a.nickname.clone())) {
+                form::open(app, platform, Some(name));
             }
         }
+        Act::Platform(i) => {
+            if let Some(p) = Platform::from_index(i) {
+                form::set_platform(app, p);
+            }
+        }
+        Act::ImportSteam => form::import_steam(app),
         Act::Launch(i) => {
             let id = i.checked_sub(1).and_then(|g| riot::LAUNCH_TARGETS.get(g)).map(|g| g.2.to_string());
             prefs::set_string(prefs::LAUNCH, id.as_deref().unwrap_or(""));
@@ -1098,7 +1106,6 @@ fn main() {
             theme,
             taskbar_light: light,
             ui,
-            store: Store::default(),
             anchor: POINT::default(),
             accessible: accessibility::Announcements::default(),
             icon: None,
@@ -1138,7 +1145,7 @@ fn main() {
             if flag("--add") {
                 with(|a| {
                     flyout::show(a);
-                    form::open(a, None);
+                    form::open(a, Platform::Riot, None);
                 });
             }
             if flag("--settings") {

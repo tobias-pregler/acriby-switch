@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+use acriby_switch::creds::Store;
+use acriby_switch::platform::Platform;
 use acriby_switch::{prefs, riot};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
@@ -170,9 +172,23 @@ fn frame(app: &mut App, show: bool) {
 
 /// Reads what the panel shows from the store, Riot's records and the registry.
 pub fn load(app: &mut App) {
-    app.ui.accounts =
-        app.store.list().into_iter().map(|a| Account { nickname: a.nickname, username: a.username }).collect();
-    app.ui.last = prefs::get_string(prefs::LAST_ACCOUNT).filter(|l| app.ui.accounts.iter().any(|a| a.nickname == *l));
+    app.ui.accounts = Platform::ALL
+        .iter()
+        .flat_map(|&p| {
+            Store::for_platform(p).list().into_iter().map(move |a| Account {
+                platform: p,
+                nickname: a.nickname,
+                // An Epic account's saved "username" is the launcher's account id: nothing to show.
+                username: if p == Platform::Epic { String::new() } else { a.username },
+            })
+        })
+        .collect();
+    for p in Platform::ALL {
+        let accounts = &app.ui.accounts;
+        app.ui.last[p.index()] = prefs::get_string(p.last_pref())
+            .filter(|l| accounts.iter().any(|a| a.platform == p && a.nickname == *l));
+    }
+    app.ui.steam_importable = form::steam_to_import(&app.ui.accounts).len();
     app.ui.launch = prefs::get_string(prefs::LAUNCH).filter(|id| riot::LAUNCH_TARGETS.iter().any(|g| g.2 == id));
     app.ui.ask = prefs::get_bool(prefs::ASK_BEFORE_CLOSING, false);
     app.ui.show_usernames = prefs::get_bool(prefs::SHOW_USERNAMES, true);

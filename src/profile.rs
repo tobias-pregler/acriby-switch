@@ -90,3 +90,59 @@ pub fn update_test_key() -> Option<String> {
     name()?;
     std::env::var("ACRIBY_UPDATE_KEY").ok()
 }
+
+/// The credential prefix for one launcher's accounts: the app's own prefix for Riot (as it always
+/// was), `<prefix minus ':'>-Steam:` and `-Epic:` for the others. Windows matches `<prefix>*`
+/// when listing, so the three sets never overlap.
+pub fn credential_prefix_for(platform: crate::platform::Platform) -> String {
+    let base = credential_prefix();
+    match platform.tag() {
+        "" => base,
+        tag => format!("{}-{tag}:", base.trim_end_matches(':')),
+    }
+}
+
+/// Where the app keeps data that isn't a password: `%LOCALAPPDATA%\AcribySwitch`. A test profile
+/// has only its own test folder, or none.
+pub fn data_dir() -> Option<PathBuf> {
+    if name().is_some() {
+        return test_dir("ACRIBY_DATA_DIR");
+    }
+    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("AcribySwitch"))
+}
+
+/// Steam's settings key under HKCU (it names Steam's folder and the account it signs in to). A
+/// test profile uses a key inside its own.
+pub fn steam_key() -> String {
+    match name() {
+        Some(_) => format!(r"{}\Valve\Steam", registry_key()),
+        None => r"Software\Valve\Steam".into(),
+    }
+}
+
+/// Where the Epic Games Launcher records the signed-in account's id, under HKCU.
+pub fn epic_identifiers_key() -> String {
+    match name() {
+        Some(_) => format!(r"{}\Epic Games\Unreal Engine\Identifiers", registry_key()),
+        None => r"Software\Epic Games\Unreal Engine\Identifiers".into(),
+    }
+}
+
+/// The Epic Games Launcher's own data: `%LOCALAPPDATA%\EpicGamesLauncher`. A test profile has
+/// only its own test folder, or none.
+pub fn epic_appdata() -> Option<PathBuf> {
+    if name().is_some() {
+        return test_dir("ACRIBY_EPIC_DATA");
+    }
+    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("EpicGamesLauncher"))
+}
+
+/// The launcher's install records, one `.item` file per installed game:
+/// `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests`. A test profile has only its own.
+pub fn epic_manifests() -> Option<PathBuf> {
+    if name().is_some() {
+        return test_dir("ACRIBY_EPIC_MANIFESTS");
+    }
+    let data = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    Some(data.join(r"Epic\EpicGamesLauncher\Data\Manifests"))
+}

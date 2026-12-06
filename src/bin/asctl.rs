@@ -107,7 +107,7 @@ fn probe() -> i32 {
     let games: Vec<String> =
         riot::installed_games().iter().map(|g| format!("{} ({})", g.name, g.dir.display())).collect();
     println!("installed games: {}", if games.is_empty() { "none found".into() } else { games.join(", ") });
-    let running = acriby_switch::switch::running_games();
+    let running = acriby_switch::switch::running_games(acriby_switch::platform::Platform::Riot);
     println!(
         "running games: {}",
         if running.is_empty() { "none".into() } else { acriby_switch::switch::names(&running) }

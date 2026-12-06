@@ -24,7 +24,7 @@ impl Invalid {
             Invalid::NicknameEmpty => "Enter a nickname for this account.",
             Invalid::NicknameTooLong => "Keep the nickname to 40 characters or fewer.",
             Invalid::NicknameTaken => "Another saved account already uses this nickname.",
-            Invalid::UsernameEmpty => "Enter the Riot username.",
+            Invalid::UsernameEmpty => "Enter the account name.",
             Invalid::UsernameTooLong => "That username is too long.",
             Invalid::PasswordEmpty => "Enter the password.",
             Invalid::PasswordTooLong => "That password is too long.",
@@ -44,7 +44,8 @@ pub fn nickname_from_target<'a>(prefix: &str, target: &'a str) -> Option<&'a str
 
 /// Checks the add/edit form. Nickname and username are compared after trimming (the caller
 /// stores the trimmed values); the password is never trimmed. `password_len` is None when
-/// editing and the password field was left blank (keep the saved one). `editing` is the
+/// editing and the password field was left blank (keep the saved one). With `password_required`
+/// false (Steam and Epic accounts) the password isn't checked at all. `editing` is the
 /// nickname being edited, which may keep its own name.
 pub fn validate(
     nickname: &str,
@@ -52,6 +53,7 @@ pub fn validate(
     password_len: Option<usize>,
     existing: &[String],
     editing: Option<&str>,
+    password_required: bool,
 ) -> Result<(), Invalid> {
     let nickname = nickname.trim();
     let username = username.trim();
@@ -75,6 +77,9 @@ pub fn validate(
     }
     if username.chars().count() > MAX_USERNAME {
         return Err(Invalid::UsernameTooLong);
+    }
+    if !password_required {
+        return Ok(());
     }
     match password_len {
         Some(0) => Err(Invalid::PasswordEmpty),

@@ -9,10 +9,16 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 
 use crate::gfx::{Gfx, Paint, Rgb, Theme};
+use acriby_switch::platform::Platform;
+
 use crate::panel::{Account, Act, Form, Ui, Updates, View, WIDTH};
 
 fn account(nickname: &str, username: &str) -> Account {
-    Account { nickname: nickname.into(), username: username.into() }
+    on(Platform::Riot, nickname, username)
+}
+
+fn on(platform: Platform, nickname: &str, username: &str) -> Account {
+    Account { platform, nickname: nickname.into(), username: username.into() }
 }
 
 fn sample() -> Ui {
@@ -22,9 +28,13 @@ fn sample() -> Ui {
         account("Smurf", "sample-alt"),
         account("Ranked grind", "sample-grind"),
         account("Unrated with friends", "a-long-sample-username-2026"),
+        on(Platform::Steam, "Main", "sample_steam"),
+        on(Platform::Steam, "CS alt", "sample_cs_alt"),
+        on(Platform::Epic, "Fortnite", ""),
     ];
+    ui.steam_importable = 1;
     ui.updates = Updates::Idle;
-    ui.last = Some("Smurf".into());
+    ui.last = [Some("Smurf".into()), Some("Main".into()), None];
     ui.launch = Some("valorant.live".into());
     ui.startup = true;
     ui
@@ -108,7 +118,7 @@ pub fn run(dir: &str) {
     shots.push(("02-main-light", sample(), light, 1.0));
     let mut u = sample();
     u.hover = Some(Act::Switch(0));
-    u.busy = Some("Ranked grind".into());
+    u.busy = Some((Platform::Riot, "Ranked grind".into()));
     shots.push(("03-signing-in-hover", u, dark, 1.0));
     shots.push(("04-empty", Ui::new(), dark, 1.0));
     let mut u = sample();
@@ -117,7 +127,7 @@ pub fn run(dir: &str) {
     u.error = Some("The Riot Client didn't open within 2 minutes.".into());
     shots.push(("05-long-name-error", u, dark, 1.0));
     let mut u = sample();
-    u.view = View::Confirm { nickname: "Daily".into(), games: "VALORANT".into(), count: 1 };
+    u.view = View::Confirm { platform: Platform::Riot, nickname: "Daily".into(), games: "VALORANT".into(), count: 1 };
     shots.push(("06-confirm", u, dark, 1.0));
     let mut u = sample();
     u.view = View::Form(Form::default());
@@ -128,6 +138,7 @@ pub fn run(dir: &str) {
         editing: Some("Smurf".into()),
         error: Some("Another saved account already uses this nickname.".into()),
         remove_armed: true,
+        ..Default::default()
     });
     shots.push(("08-edit-error-remove", u, light, 1.0));
     shots.push(("09-main-150pct", sample(), dark, 1.5));
@@ -160,6 +171,24 @@ pub fn run(dir: &str) {
     u.view = View::Settings;
     u.updates = Updates::Checking;
     shots.push(("17-settings-checking", u, light, 1.0));
+    let mut u = sample();
+    u.view = View::Form(Form { platform: Platform::Steam, ..Default::default() });
+    u.focus = Some(Act::Field(1));
+    shots.push(("18-add-steam", u, dark, 1.0));
+    let mut u = sample();
+    u.view = View::Form(Form {
+        platform: Platform::Epic,
+        error: Some("The Epic Games Launcher isn\u{2019}t signed in. Sign in there with \u{201C}Remember me\u{201D} ticked, then save.".into()),
+        ..Default::default()
+    });
+    shots.push(("19-add-epic-error", u, light, 1.0));
+    let mut u = sample();
+    u.view = View::Confirm { platform: Platform::Steam, nickname: "CS alt".into(), games: "Counter-Strike 2".into(), count: 1 };
+    shots.push(("20-confirm-steam", u, dark, 1.0));
+    let mut u = sample();
+    u.accounts.retain(|a| a.platform != Platform::Riot);
+    u.steam_importable = 0;
+    shots.push(("21-main-no-riot", u, dark, 1.0));
 
     for (name, mut ui, t, scale) in shots {
         let path = dir.join(format!("{name}.png"));

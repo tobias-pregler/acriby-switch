@@ -3,6 +3,7 @@
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
+use acriby_switch::platform::Platform;
 use acriby_switch::riot::LAUNCH_TARGETS;
 
 use crate::gfx::{rect, Align, Font, Gfx, Paint, Rgb, Theme};
@@ -62,6 +63,10 @@ pub enum Act {
     Field(usize),
     /// The version in Settings' footer: checks for an update now (and installs it).
     CheckUpdates,
+    /// The add form's launcher choice: an index of `Platform::ALL`.
+    Platform(usize),
+    /// Saves every account Steam remembers that isn't saved yet.
+    ImportSteam,
 }
 
 impl Act {
@@ -86,6 +91,8 @@ impl Act {
             Act::Remove => 9,
             Act::Settings => 10,
             Act::CheckUpdates => 12,
+            Act::ImportSteam => 13,
+            Act::Platform(i) => 400 + i as i32,
         }
     }
 }
@@ -98,6 +105,7 @@ pub enum View {
     /// Asking before closing running games: the account to switch to, the games' names and how
     /// many there are.
     Confirm {
+        platform: Platform,
         nickname: String,
         games: String,
         count: usize,
@@ -128,6 +136,8 @@ impl View {
 /// The add/edit form's state; the text itself lives in the native text boxes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Form {
+    /// Which launcher the account is for (chosen when adding, fixed when editing).
+    pub platform: Platform,
     /// The nickname being edited, or None when adding.
     pub editing: Option<String>,
     pub error: Option<String>,
@@ -139,17 +149,28 @@ pub struct Form {
 pub const FIELD_NAMES: [&str; 3] = ["Nickname", "Riot username", "Password"];
 
 /// A text box's label (and spoken name) in the form.
-pub fn field_name(i: usize, editing: bool) -> &'static str {
-    if i == 2 && editing {
-        "New password"
-    } else {
-        FIELD_NAMES[i]
+pub fn field_name(i: usize, editing: bool, platform: Platform) -> &'static str {
+    match i {
+        1 => platform.username_label().unwrap_or(FIELD_NAMES[1]),
+        2 if editing => "New password",
+        _ => FIELD_NAMES[i],
+    }
+}
+
+/// How many of the form's text boxes a launcher's accounts use: Riot all three, Steam a nickname
+/// and the account name, Epic only a nickname (its sign-in is copied from the launcher).
+pub fn field_count(platform: Platform) -> usize {
+    match platform {
+        Platform::Riot => 3,
+        Platform::Steam => 2,
+        Platform::Epic => 1,
     }
 }
 
 /// One saved account as the list shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
+    pub platform: Platform,
     pub nickname: String,
     pub username: String,
 }
@@ -325,12 +346,14 @@ pub struct Control {
 
 pub struct Ui {
     pub view: View,
-    /// Saved accounts, sorted by nickname ignoring case.
+    /// Saved accounts, by launcher (in `Platform::ALL`'s order), then by nickname ignoring case.
     pub accounts: Vec<Account>,
-    /// The account last switched to.
-    pub last: Option<String>,
+    /// The account last switched to on each launcher (indexed by `Platform::index`).
+    pub last: [Option<String>; 3],
     /// The account being signed in to right now.
-    pub busy: Option<String>,
+    pub busy: Option<(Platform, String)>,
+    /// How many accounts Steam remembers that aren't saved here yet (offered for import).
+    pub steam_importable: usize,
     /// The product id opened after sign-in (always one of `riot::LAUNCH_TARGETS`), or None.
     pub launch: Option<String>,
     pub ask: bool,
@@ -373,8 +396,9 @@ impl Ui {
         Ui {
             view: View::Main,
             accounts: Vec::new(),
-            last: None,
+            last: [None, None, None],
             busy: None,
+            steam_importable: 0,
             launch: None,
             ask: false,
             show_usernames: true,
@@ -490,8 +514,8 @@ impl Ui {
         }
         match &self.view {
             View::Form(f) => f.error.clone(),
-            View::Confirm { nickname, games, count } => Some(confirm_text(nickname, games, *count).1),
-            View::Main | View::Settings => self.busy.as_ref().map(|n| format!("Signing in to {n}")),
+            View::Confirm { nickname, games, count, .. } => Some(confirm_text(nickname, games, *count).1),
+            View::Main | View::Settings => self.busy.as_ref().map(|(_, n)| format!("Signing in to {n}")),
         }
     }
 
@@ -546,7 +570,7 @@ impl Ui {
         let h = match &self.view {
             View::Main => main_view(&mut c, self),
             View::Settings => settings_view(&mut c, self),
-            View::Confirm { nickname, games, count } => confirm_view(&mut c, nickname, games, *count),
+            View::Confirm { nickname, games, count, .. } => confirm_view(&mut c, nickname, games, *count),
             View::Form(f) => form_view(&mut c, self, f),
         };
         self.motion = motion;
@@ -606,6 +630,8 @@ pub enum Anim {
     Appearance = 2,
     /// A new view sliding and fading in.
     Page = 3,
+    /// The add form's launcher pill.
+    Platform = 4,
     Ask = 10,
     Startup = 11,
     Usernames = 12,
@@ -623,6 +649,7 @@ pub enum Anim {
 
 const K_LAUNCH: u32 = Anim::Launch as u32;
 const K_PAGE: u32 = Anim::Page as u32;
+const K_PLATFORM: u32 = Anim::Platform as u32;
 const K_HOVER: u32 = Anim::Hover as u32;
 const K_FOCUS: u32 = Anim::Focus as u32;
 const K_APPEARANCE: u32 = Anim::Appearance as u32;
@@ -861,8 +888,13 @@ impl Cv<'_, '_> {
         let h = 38.0;
         let row = rect(LIST_X, y, LIST_W, h);
         let busy = ui.busy.is_some();
-        let signing_in = ui.busy.as_deref() == Some(name);
-        let last = ui.last.as_deref() == Some(name);
+        let signing_in = ui.busy.as_ref().is_some_and(|(p, n)| *p == a.platform && n == name);
+        let last = ui.last[a.platform.index()].as_deref() == Some(name);
+        // Riot's rows keep their plain names; the others say which launcher they sign in to.
+        let spoken = match a.platform {
+            Platform::Riot => name.to_string(),
+            p => format!("{name} ({})", p.name()),
+        };
         let on_row = self.hover_t(Act::Switch(i));
         let on_edit = self.hover_t(Act::Edit(i));
         let k = if busy { 0.0 } else { on_row.max(on_edit) };
@@ -908,13 +940,13 @@ impl Cv<'_, '_> {
         self.control(
             row,
             Act::Switch(i),
-            || format!("Sign in to {name}"),
+            || format!("Sign in to {spoken}"),
             ControlKind::Button,
             !busy,
             (!status.is_empty()).then_some(status),
         );
         let rest = t.faint.mix(t.muted, on_row);
-        self.icon_button(edit, Act::Edit(i), format!("Edit {name}"), t.raised, rest, |c, x, y, ink| {
+        self.icon_button(edit, Act::Edit(i), format!("Edit {spoken}"), t.raised, rest, |c, x, y, ink| {
             c.pencil(x, y, ink)
         });
         h
@@ -952,7 +984,7 @@ impl Cv<'_, '_> {
     fn footer(&mut self, y: f32, ui: &Ui) -> f32 {
         let t = *self.t;
         let h = self.footer_band(y);
-        self.text("Open:", Font::Small, rect(EDGE, y, 120.0, h), t.muted, Align::Left, true);
+        self.text("Riot opens:", Font::Small, rect(EDGE, y, 120.0, h), t.muted, Align::Left, true);
         let mut items = vec![("None", "Launch after sign-in: None".to_string(), Act::Launch(0), ui.launch.is_none())];
         for (i, (short, full, id)) in LAUNCH_TARGETS.iter().enumerate() {
             let on = ui.launch.as_deref() == Some(*id);
@@ -1117,6 +1149,13 @@ impl Cv<'_, '_> {
         }
     }
 
+    /// An arrow into a tray: bringing accounts in.
+    fn download(&self, cx: f32, cy: f32, ink: Rgb) {
+        self.lines(&[(cx, cy - 5.5), (cx, cy + 1.5)], ink, 1.4);
+        self.lines(&[(cx - 3.0, cy - 1.5), (cx, cy + 1.5), (cx + 3.0, cy - 1.5)], ink, 1.4);
+        self.lines(&[(cx - 5.5, cy + 2.5), (cx - 5.5, cy + 5.5), (cx + 5.5, cy + 5.5), (cx + 5.5, cy + 2.5)], ink, 1.4);
+    }
+
     fn plus(&self, cx: f32, cy: f32, ink: Rgb) {
         self.lines(&[(cx - 5.5, cy), (cx + 5.5, cy)], ink, 1.6);
         self.lines(&[(cx, cy - 5.5), (cx, cy + 5.5)], ink, 1.6);
@@ -1152,17 +1191,43 @@ impl Cv<'_, '_> {
 
 fn main_view(c: &mut Cv, ui: &Ui) -> f32 {
     let mut y = 8.0;
-    y += c.section("Accounts", y);
-    for (i, a) in ui.accounts.iter().enumerate() {
-        y += c.account(y, i, a, ui) + 2.0;
+    // One group per launcher that has accounts, in a fixed order; "Accounts" while there are none.
+    if ui.accounts.is_empty() {
+        y += c.section("Accounts", y);
+    }
+    for p in Platform::ALL {
+        let mut first = true;
+        for (i, a) in ui.accounts.iter().enumerate().filter(|(_, a)| a.platform == p) {
+            if first {
+                if y > 8.0 {
+                    y += 6.0;
+                }
+                y += c.section(p.name(), y);
+                first = false;
+            }
+            y += c.account(y, i, a, ui) + 2.0;
+        }
     }
     y += 8.0;
     y += c.section("Actions", y);
     y += c.action(y, "Add account", Act::Add, |c, x, y, ink| c.plus(x, y, ink)) + 2.0;
+    if ui.steam_importable > 0 {
+        let label = match ui.steam_importable {
+            1 => "Import 1 Steam account".to_string(),
+            n => format!("Import {n} Steam accounts"),
+        };
+        y += c.action(y, &label, Act::ImportSteam, |c, x, y, ink| c.download(x, y, ink)) + 2.0;
+    }
     y += c.action(y, "Settings", Act::Settings, |c, x, y, ink| c.gear(x, y, ink));
     y += 6.0;
     y += c.error(y, &ui.error);
-    y + c.footer(y, ui)
+    // What the Riot Client opens after sign-in only matters with Riot accounts (or before any).
+    let riot = ui.accounts.is_empty() || ui.accounts.iter().any(|a| a.platform == Platform::Riot);
+    if riot {
+        y + c.footer(y, ui)
+    } else {
+        y + 4.0
+    }
 }
 
 fn settings_view(c: &mut Cv, ui: &Ui) -> f32 {
@@ -1210,8 +1275,19 @@ fn confirm_view(c: &mut Cv, nickname: &str, games: &str, count: usize) -> f32 {
 fn form_view(c: &mut Cv, ui: &Ui, f: &Form) -> f32 {
     let t = *c.t;
     let mut y = c.back_row(if f.editing.is_some() { "Edit account" } else { "Add account" });
-    for i in 0..FIELD_NAMES.len() {
-        let label = field_name(i, f.editing.is_some());
+    if f.editing.is_none() {
+        let items: Vec<(&str, String, Act, bool)> = Platform::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.short(), format!("Launcher: {}", p.name()), Act::Platform(i), f.platform == *p))
+            .collect();
+        let top = y - 6.0;
+        let h = c.labelled(top, "Launcher");
+        c.pills(top + (h - FOOT_BTN_H) / 2.0, K_PLATFORM, &items);
+        y = top + h + 6.0;
+    }
+    for i in 0..field_count(f.platform) {
+        let label = field_name(i, f.editing.is_some(), f.platform);
         y += c.section(label, y);
         let r = rect(EDGE, y, WIDTH - 2.0 * EDGE, FIELD_H);
         c.fill(r, 9.0, t.track, 1.0);
@@ -1244,6 +1320,9 @@ fn form_view(c: &mut Cv, ui: &Ui, f: &Form) -> f32 {
         c.control(r, Act::Field(i), || label.to_string(), ControlKind::Field, true, None);
         y += FIELD_H + 10.0;
     }
+    if let Some(hint) = form_hint(f) {
+        y += c.para(hint, Font::Small, EDGE, y - 2.0, WIDTH - 2.0 * EDGE, t.muted) + 10.0;
+    }
     if let Some(e) = &f.error {
         y += c.para(e, Font::Small, EDGE, y - 4.0, WIDTH - 2.0 * EDGE, t.bad) + 8.0;
     }
@@ -1260,4 +1339,22 @@ fn form_view(c: &mut Cv, ui: &Ui, f: &Form) -> f32 {
     }
     c.buttons(y, &[("Cancel", "Cancel", Act::Cancel, Btn::Quiet), ("Save", "Save", Act::Save, Btn::Primary)]);
     y + FOOT_H
+}
+
+/// What the form says under its boxes about how a launcher's accounts sign in.
+fn form_hint(f: &Form) -> Option<&'static str> {
+    match (f.platform, f.editing.is_some()) {
+        (Platform::Riot, _) => None,
+        (Platform::Steam, _) => Some(
+            "The name you sign in to Steam with. If Steam doesn\u{2019}t remember this account yet, it asks for \
+            the password once: tick \u{201C}Remember me\u{201D} and later switches need none.",
+        ),
+        (Platform::Epic, false) => Some(
+            "First sign in to the Epic Games Launcher as this account with \u{201C}Remember me\u{201D} ticked. \
+            Saving keeps a copy of that sign-in, encrypted for your Windows account.",
+        ),
+        (Platform::Epic, true) => {
+            Some("If the launcher is signed in as this account, saving also refreshes its copy of the sign-in.")
+        }
+    }
 }

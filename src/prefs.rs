@@ -14,6 +14,9 @@ use crate::profile;
 pub const ASK_BEFORE_CLOSING: &str = "AskBeforeClosingGame";
 /// The nickname of the account last switched to, marked in the panel.
 pub const LAST_ACCOUNT: &str = "LastAccount";
+/// The same for Steam and for Epic Games: each launcher has its own last-used account.
+pub const LAST_STEAM_ACCOUNT: &str = "LastSteamAccount";
+pub const LAST_EPIC_ACCOUNT: &str = "LastEpicAccount";
 /// 1 (default) shows each account's Riot username beside its nickname in the list.
 pub const SHOW_USERNAMES: &str = "ShowUsernames";
 /// What the Riot Client opens after sign-in: empty for nothing, else `<product>.<patchline>`
@@ -46,7 +49,7 @@ fn open(path: &str) -> Option<HKEY> {
     Some(key)
 }
 
-fn set_raw(path: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) {
+pub fn set_raw(path: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) {
     if let Some(k) = open(path) {
         unsafe {
             let _ = RegSetValueExW(k, &HSTRING::from(name), None, kind, Some(data));
@@ -91,7 +94,7 @@ pub fn set_dword(name: &str, v: u32) {
     set_raw(&profile::registry_key(), name, REG_DWORD, &v.to_le_bytes());
 }
 
-fn get_string_at(path: &str, name: &str) -> Option<String> {
+pub fn get_string_at(path: &str, name: &str) -> Option<String> {
     let (path, name) = (HSTRING::from(path), HSTRING::from(name));
     // Read the size, then the value; a value that grew in between is read again.
     for _ in 0..3 {
@@ -118,7 +121,7 @@ fn get_string_at(path: &str, name: &str) -> Option<String> {
     None
 }
 
-fn set_string_at(path: &str, name: &str, value: &str) {
+pub fn set_string_at(path: &str, name: &str, value: &str) {
     let bytes: Vec<u8> = value.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
     set_raw(path, name, REG_SZ, &bytes);
 }
@@ -193,4 +196,9 @@ pub fn promote_tray_icon() -> bool {
             None => false,
         }
     }
+}
+
+/// A DWORD value under HKCU `path`.
+pub fn set_dword_at(path: &str, name: &str, v: u32) {
+    set_raw(path, name, REG_DWORD, &v.to_le_bytes());
 }

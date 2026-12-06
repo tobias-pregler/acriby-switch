@@ -64,11 +64,7 @@ pub fn launch_args(id: &str) -> Option<[String; 2]> {
 pub fn installed_games() -> Vec<Game> {
     let mut games: Vec<Game> = Vec::new();
     let Ok(products) = std::fs::read_dir(metadata_dir()) else { return games };
-    let protected: Vec<PathBuf> =
-        ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE", "LOCALAPPDATA", "APPDATA"]
-            .iter()
-            .filter_map(|v| std::env::var_os(v).map(PathBuf::from))
-            .collect();
+    let protected = protected_dirs();
     for product in products.flatten() {
         let id = product.file_name().to_string_lossy().to_string();
         let Ok(files) = std::fs::read_dir(product.path()) else { continue };
@@ -95,7 +91,7 @@ pub fn installed_games() -> Vec<Game> {
 /// Every process inside a game's folder counts as that game and is closed when switching, so the
 /// folder must be specific: at least two folders below a drive (`C:\Riot Games\VALORANT`), and
 /// never one that is or holds Windows, Program Files or the user's profile.
-fn is_game_folder(dir: &Path, protected: &[PathBuf]) -> bool {
+pub fn is_game_folder(dir: &Path, protected: &[PathBuf]) -> bool {
     let depth = dir.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
     let lower = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
     let d = lower(dir);
@@ -146,4 +142,13 @@ pub fn client_path() -> Option<PathBuf> {
 /// The Riot Client folder, which every Riot Client process lives under.
 pub fn client_dir(exe: &Path) -> Option<PathBuf> {
     exe.parent().map(Path::to_path_buf)
+}
+
+/// Folders no game folder may be or contain: Windows, Program Files, ProgramData and the user's
+/// profile. Closing "every process in the game's folder" must never reach those.
+pub fn protected_dirs() -> Vec<PathBuf> {
+    ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE", "LOCALAPPDATA", "APPDATA"]
+        .iter()
+        .filter_map(|v| std::env::var_os(v).map(PathBuf::from))
+        .collect()
 }

@@ -1,10 +1,12 @@
 //! The add/edit account form: three native text boxes laid over the drawn fields, and saving or
 //! removing the account. The password is read straight into a `Secret` and never kept in a
-//! `String`.
+//! `String`. Steam accounts use two of the boxes and Epic accounts one (see `panel::field_count`);
+//! neither keeps a password.
 
 use acriby_switch::accounts;
-use acriby_switch::creds::{wipe, Secret};
-use acriby_switch::prefs;
+use acriby_switch::creds::{wipe, Secret, Store};
+use acriby_switch::platform::Platform;
+use acriby_switch::{epic, prefs, steam};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
@@ -148,19 +150,22 @@ pub fn clear_fields(app: &mut App) {
     }
 }
 
-pub fn open(app: &mut App, editing: Option<String>) {
+/// Opens the form for a new account of `platform` (the launcher can still be changed there), or
+/// to edit `platform`'s account `editing`.
+pub fn open(app: &mut App, platform: Platform, editing: Option<String>) {
     let username = editing
         .as_deref()
-        .and_then(|n| app.ui.accounts.iter().find(|a| a.nickname == n))
+        .and_then(|n| app.ui.accounts.iter().find(|a| a.platform == platform && a.nickname == n))
         .map(|a| a.username.clone())
         .unwrap_or_default();
     let nickname = editing.clone().unwrap_or_default();
     app.fx(Fx::Text(app.fields[0], nickname.clone()));
     app.fx(Fx::Text(app.fields[1], username.clone()));
     app.fx(Fx::Text(app.fields[PASSWORD], String::new()));
-    name_field(app.fields[PASSWORD], field_name(PASSWORD, editing.is_some()));
+    name_field(app.fields[1], field_name(1, editing.is_some(), platform));
+    name_field(app.fields[PASSWORD], field_name(PASSWORD, editing.is_some(), platform));
     app.ui.field_text = [nickname, username];
-    app.ui.view = View::Form(Form { editing, ..Default::default() });
+    app.ui.view = View::Form(Form { platform, editing, ..Default::default() });
     app.ui.error = None;
     app.ui.scroll = 0.0;
     app.ui.focus = Some(Act::Field(0));
@@ -172,12 +177,14 @@ pub fn open(app: &mut App, editing: Option<String>) {
 /// the button that opened the form, or the first control if that account has gone.
 pub fn close(app: &mut App) {
     clear_fields(app);
-    let editing = app.ui.form().and_then(|f| f.editing.clone());
+    let form = app.ui.form().map(|f| (f.platform, f.editing.clone()));
     app.ui.view = View::Main;
     flyout::load(app);
-    let opener = match editing {
-        Some(name) => app.ui.accounts.iter().position(|a| a.nickname == name).map(Act::Edit),
-        None => Some(Act::Add),
+    let opener = match form {
+        Some((platform, Some(name))) => {
+            app.ui.accounts.iter().position(|a| a.platform == platform && a.nickname == name).map(Act::Edit)
+        }
+        _ => Some(Act::Add),
     };
     app.ui.focus = opener.filter(|_| app.ui.keyboard);
     flyout::refresh(app);
@@ -192,27 +199,47 @@ fn show_error(app: &mut App, e: String) {
     flyout::refresh(app);
 }
 
+fn invalid(i: accounts::Invalid) -> String {
+    i.message().to_string()
+}
+
 pub fn save(app: &mut App) {
-    let Some(old) = app.ui.form().map(|f| f.editing.clone()) else { return };
+    let Some((platform, old)) = app.ui.form().map(|f| (f.platform, f.editing.clone())) else { return };
+    let store = Store::for_platform(platform);
     let nickname = String::from_utf16_lossy(&text_of(app.fields[0])).trim().to_string();
     let username = String::from_utf16_lossy(&text_of(app.fields[1])).trim().to_string();
-    let mut pw = text_of(app.fields[PASSWORD]);
-    let password = if pw.is_empty() && old.is_some() { None } else { Some(Secret::new(std::mem::take(&mut pw))) };
-    wipe(&mut pw);
-    let existing: Vec<String> = app.ui.accounts.iter().map(|a| a.nickname.clone()).collect();
-    let result =
-        accounts::validate(&nickname, &username, password.as_ref().map(|p| p.len()), &existing, old.as_deref())
-            .map_err(|i| i.message().to_string())
-            .and_then(|()| match (&old, &password) {
-                (None, Some(p)) => app.store.save(&nickname, &username, p),
-                (None, None) => Err(accounts::Invalid::PasswordEmpty.message().to_string()),
-                (Some(o), p) => app.store.update(o, &nickname, &username, p.as_ref()),
-            });
-    drop(password);
+    let existing: Vec<String> =
+        app.ui.accounts.iter().filter(|a| a.platform == platform).map(|a| a.nickname.clone()).collect();
+    let result = match platform {
+        Platform::Riot => {
+            let mut pw = text_of(app.fields[PASSWORD]);
+            let password =
+                if pw.is_empty() && old.is_some() { None } else { Some(Secret::new(std::mem::take(&mut pw))) };
+            wipe(&mut pw);
+            let len = password.as_ref().map(|p| p.len());
+            accounts::validate(&nickname, &username, len, &existing, old.as_deref(), true).map_err(invalid).and_then(
+                |()| match (&old, &password) {
+                    (None, Some(p)) => store.save(&nickname, &username, p),
+                    (None, None) => Err(invalid(accounts::Invalid::PasswordEmpty)),
+                    (Some(o), p) => store.update(o, &nickname, &username, p.as_ref()),
+                },
+            )
+        }
+        Platform::Steam => {
+            let none = Secret::new(Vec::new());
+            accounts::validate(&nickname, &username, None, &existing, old.as_deref(), false)
+                .map_err(invalid)
+                .and_then(|()| match &old {
+                    None => store.save(&nickname, &username, &none),
+                    Some(o) => store.update(o, &nickname, &username, Some(&none)),
+                })
+        }
+        Platform::Epic => save_epic(&store, &nickname, &existing, old.as_deref()),
+    };
     match result {
         Ok(()) => {
-            if old.is_some() && old == prefs::get_string(prefs::LAST_ACCOUNT) {
-                prefs::set_string(prefs::LAST_ACCOUNT, &nickname);
+            if old.is_some() && old == prefs::get_string(platform.last_pref()) {
+                prefs::set_string(platform.last_pref(), &nickname);
             }
             close(app);
         }
@@ -220,19 +247,105 @@ pub fn save(app: &mut App) {
     }
 }
 
+/// Adding: copies the launcher's current sign-in for a new account. Editing: renames, and takes a
+/// fresh copy when the launcher is signed in as this account.
+fn save_epic(store: &Store, nickname: &str, existing: &[String], old: Option<&str>) -> Result<(), String> {
+    let none = Secret::new(Vec::new());
+    match old {
+        None => {
+            accounts::validate(nickname, "-", None, existing, None, false).map_err(invalid)?;
+            if !epic::signed_in() {
+                return Err("The Epic Games Launcher isn\u{2019}t signed in. Sign in there with \u{201C}Remember me\u{201D} \
+                    ticked, then save."
+                    .into());
+            }
+            let id = epic::new_account_id();
+            if let Some(other) = store.list().into_iter().find(|a| a.username == id) {
+                return Err(format!("This Epic account is already saved as \u{201C}{}\u{201D}.", other.nickname));
+            }
+            epic::capture(&id)?;
+            store.save(nickname, &id, &none).inspect_err(|_| epic::forget(&id))
+        }
+        Some(o) => {
+            let id = store.username(o).ok_or("This account is no longer saved.")?;
+            accounts::validate(nickname, &id, None, existing, Some(o), false).map_err(invalid)?;
+            if epic::current_account_id().as_deref() == Some(id.as_str()) && epic::signed_in() {
+                epic::capture(&id)?;
+            }
+            store.update(o, nickname, &id, Some(&none))
+        }
+    }
+}
+
+/// Switches the form to another launcher (adding only). What was typed stays in the boxes.
+pub fn set_platform(app: &mut App, platform: Platform) {
+    let Some(f) = app.ui.form_mut() else { return };
+    if f.editing.is_some() || f.platform == platform {
+        return;
+    }
+    f.platform = platform;
+    f.error = None;
+    name_field(app.fields[1], field_name(1, false, platform));
+    flyout::refresh(app);
+    place_fields(app);
+}
+
+/// Accounts Steam remembers on this PC that aren't saved here yet.
+pub fn steam_to_import(saved: &[crate::panel::Account]) -> Vec<steam::User> {
+    steam::users()
+        .into_iter()
+        .filter(|u| {
+            !saved.iter().any(|a| a.platform == Platform::Steam && a.username.eq_ignore_ascii_case(&u.account))
+        })
+        .collect()
+}
+
+/// Saves every account Steam remembers that isn't saved yet, named by its Steam display name (or
+/// its account name, when that name is taken or empty).
+pub fn import_steam(app: &mut App) {
+    let store = Store::for_platform(Platform::Steam);
+    let mut taken: Vec<String> =
+        app.ui.accounts.iter().filter(|a| a.platform == Platform::Steam).map(|a| a.nickname.clone()).collect();
+    let none = Secret::new(Vec::new());
+    let mut error = None;
+    for u in steam_to_import(&app.ui.accounts) {
+        let clean = |s: &str| s.chars().filter(|c| !c.is_control()).take(accounts::MAX_NICKNAME).collect::<String>();
+        let candidates = [clean(u.persona.trim()), clean(&u.account), clean(&format!("{} ({})", u.persona.trim(), u.account))];
+        let Some(nick) = candidates.into_iter().map(|n| n.trim().to_string()).find(|n| {
+            accounts::validate(n, &u.account, None, &taken, None, false).is_ok()
+        }) else {
+            continue;
+        };
+        match store.save(&nick, &u.account, &none) {
+            Ok(()) => taken.push(nick),
+            Err(e) => error = Some(e),
+        }
+    }
+    flyout::load(app);
+    app.ui.error = error;
+    flyout::refresh(app);
+}
+
 /// Removes the account being edited on the second press; the first only asks.
 pub fn remove(app: &mut App) {
     let Some(f) = app.ui.form_mut() else { return };
     let Some(name) = f.editing.clone() else { return };
+    let platform = f.platform;
     if !f.remove_armed {
         f.remove_armed = true;
         flyout::refresh(app);
         return;
     }
-    match app.store.delete(&name) {
+    let store = Store::for_platform(platform);
+    // An Epic account's saved sign-in goes with it.
+    let epic_id = (platform == Platform::Epic).then(|| store.username(&name)).flatten();
+    match store.delete(&name) {
         Ok(()) => {
-            if prefs::get_string(prefs::LAST_ACCOUNT).as_deref() == Some(name.as_str()) {
-                prefs::set_string(prefs::LAST_ACCOUNT, "");
+            if let Some(id) = epic_id {
+                epic::forget(&id);
+            }
+            if prefs::get_string(platform.last_pref()).as_deref() == Some(name.as_str()) {
+                prefs::set_string(platform.last_pref(), "");
             }
             close(app);
         }

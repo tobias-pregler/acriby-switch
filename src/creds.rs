@@ -138,6 +138,11 @@ unsafe fn read_accounts(prefix: &str, creds: &[*mut CREDENTIALW]) -> Vec<Account
 }
 
 impl Store {
+    /// One launcher's saved accounts, under this copy's profile.
+    pub fn for_platform(platform: crate::platform::Platform) -> Self {
+        Store { prefix: profile::credential_prefix_for(platform) }
+    }
+
     pub fn with_prefix(prefix: &str) -> Self {
         Store { prefix: prefix.to_string() }
     }
