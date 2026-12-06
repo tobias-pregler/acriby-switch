@@ -1,0 +1,176 @@
+//! Debug builds only: `acriby-switch --shots <dir>` draws each panel state off-screen to PNG
+//! files with made-up sample accounts, for visual review. Nothing is read from or written to the
+//! Credential Manager, and no Riot process is touched.
+
+use std::path::Path;
+
+use windows::core::{GUID, HSTRING};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::*;
+
+use crate::gfx::{Gfx, Paint, Rgb, Theme};
+use crate::panel::{Account, Act, Form, Ui, Updates, View, WIDTH};
+
+fn account(nickname: &str, username: &str) -> Account {
+    Account { nickname: nickname.into(), username: username.into() }
+}
+
+fn sample() -> Ui {
+    let mut ui = Ui::new();
+    ui.accounts = vec![
+        account("Daily", "sample-daily"),
+        account("Smurf", "sample-alt"),
+        account("Ranked grind", "sample-grind"),
+        account("Unrated with friends", "a-long-sample-username-2026"),
+    ];
+    ui.updates = Updates::Idle;
+    ui.last = Some("Smurf".into());
+    ui.launch = Some("valorant.live".into());
+    ui.startup = true;
+    ui
+}
+
+fn render(g: &Gfx, ui: &mut Ui, t: &Theme, scale: f32, path: &Path) -> windows::core::Result<()> {
+    unsafe {
+        // Sized exactly as the window is: the same layout and text measurement as drawing.
+        let h = ui.render(g, None, t, 0);
+        let (bmp, rt) = g.bitmap_target((WIDTH * scale).round() as u32, (h * scale).round() as u32, scale)?;
+        rt.BeginDraw();
+        rt.Clear(Some(&t.bg.f(1.0)));
+        let p = Paint::new(&rt, g)?;
+        ui.render(g, Some(&p), t, 0);
+        // Outline like the DWM border on the real window.
+        p.stroke(crate::gfx::rect(0.0, 0.0, WIDTH, h), 8.0, t.line, 1.0, 1.0);
+        rt.EndDraw(None, None)?;
+        save_png(&bmp, path)
+    }
+}
+
+/// The tray glyph at the sizes the tray uses (100% to 200% scaling), white on a dark taskbar and
+/// near-black on a light one, at actual size.
+fn render_tray(g: &Gfx, path: &Path) -> windows::core::Result<()> {
+    let sizes = [16.0, 20.0, 24.0, 32.0];
+    let w = sizes.iter().map(|s| s + 12.0).sum::<f32>() + 12.0;
+    unsafe {
+        let (bmp, rt) = g.bitmap_target(w as u32, 104, 1.0)?;
+        rt.BeginDraw();
+        let p = Paint::new(&rt, g)?;
+        for (row, (bg, ink)) in [(Rgb(0x1C1C1C), Rgb(0xFFFFFF)), (Rgb(0xF3F3F3), Rgb(0x1B1B1B))].iter().enumerate() {
+            let top = row as f32 * 52.0;
+            p.fill(crate::gfx::rect(0.0, top, w, 52.0), 0.0, *bg, 1.0);
+            let mut x = 12.0;
+            for s in sizes {
+                p.glyph(x, top + 10.0, s, *ink);
+                x += s + 12.0;
+            }
+        }
+        rt.EndDraw(None, None)?;
+        save_png(&bmp, path)
+    }
+}
+
+fn save_png(bmp: &IWICBitmap, path: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(&HSTRING::from(path.as_os_str()), 0x40000000)?; // GENERIC_WRITE
+        let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.ok_or_else(windows::core::Error::empty)?;
+        frame.Initialize(None)?;
+        let (mut w, mut hh) = (0, 0);
+        bmp.GetSize(&mut w, &mut hh)?;
+        frame.SetSize(w, hh)?;
+        let mut fmt: GUID = GUID_WICPixelFormat32bppPBGRA;
+        frame.SetPixelFormat(&mut fmt)?;
+        frame.WriteSource(bmp, std::ptr::null())?;
+        frame.Commit()?;
+        enc.Commit()?;
+        Ok(())
+    }
+}
+
+pub fn run(dir: &str) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let dir = Path::new(dir);
+    let _ = std::fs::create_dir_all(dir);
+    let Ok(g) = Gfx::new() else { return };
+    let dark = Theme::new(true, Rgb(0x0078D4));
+    let light = Theme::new(false, Rgb(0x0078D4));
+    let mut log = format!("geist={}\n", g.uses_geist());
+
+    let mut shots: Vec<(&str, Ui, Theme, f32)> = Vec::new();
+    shots.push(("01-main-dark", sample(), dark, 1.0));
+    shots.push(("02-main-light", sample(), light, 1.0));
+    let mut u = sample();
+    u.hover = Some(Act::Switch(0));
+    u.busy = Some("Ranked grind".into());
+    shots.push(("03-signing-in-hover", u, dark, 1.0));
+    shots.push(("04-empty", Ui::new(), dark, 1.0));
+    let mut u = sample();
+    u.launch = Some("teamfighttactics.live".into());
+    u.accounts.push(account("A nickname that is far too long to fit on one line here", "sample-long"));
+    u.error = Some("The Riot Client didn't open within 2 minutes.".into());
+    shots.push(("05-long-name-error", u, dark, 1.0));
+    let mut u = sample();
+    u.view = View::Confirm { nickname: "Daily".into(), games: "VALORANT".into(), count: 1 };
+    shots.push(("06-confirm", u, dark, 1.0));
+    let mut u = sample();
+    u.view = View::Form(Form::default());
+    u.focus = Some(Act::Field(0));
+    shots.push(("07-add", u, dark, 1.0));
+    let mut u = sample();
+    u.view = View::Form(Form {
+        editing: Some("Smurf".into()),
+        error: Some("Another saved account already uses this nickname.".into()),
+        remove_armed: true,
+    });
+    shots.push(("08-edit-error-remove", u, light, 1.0));
+    shots.push(("09-main-150pct", sample(), dark, 1.5));
+    let mut u = sample();
+    u.view = View::Settings;
+    shots.push(("10-settings-dark", u, dark, 1.0));
+    let mut u = sample();
+    u.view = View::Settings;
+    u.appearance = 1;
+    u.accent = 2;
+    u.hover = Some(Act::Accent(4));
+    let violet = Theme::new(false, Rgb(0x8B5CF6));
+    shots.push(("11-settings-light-violet", u, violet, 1.0));
+    let mut u = sample();
+    u.show_usernames = false;
+    shots.push(("12-main-no-usernames", u, dark, 1.0));
+    let mut u = sample();
+    u.view = View::Settings;
+    u.hover = Some(Act::Quit);
+    u.error = Some("Windows didn't save the startup setting.".into());
+    shots.push(("13-settings-quit-hover-message", u, dark, 1.5));
+    let mut u = sample();
+    u.view = View::Form(Form { editing: Some("Smurf".into()), ..Default::default() });
+    shots.push(("15-edit-dark", u, dark, 1.0));
+    let mut u = sample();
+    u.view = View::Form(Form { editing: Some("Smurf".into()), ..Default::default() });
+    u.hover = Some(Act::Remove);
+    shots.push(("16-edit-remove-hover-150pct", u, dark, 1.5));
+    let mut u = sample();
+    u.view = View::Settings;
+    u.updates = Updates::Checking;
+    shots.push(("17-settings-checking", u, light, 1.0));
+
+    for (name, mut ui, t, scale) in shots {
+        let path = dir.join(format!("{name}.png"));
+        match render(&g, &mut ui, &t, scale, &path) {
+            Ok(()) => log.push_str(&format!("{name}: ok\n")),
+            Err(e) => log.push_str(&format!("{name}: {e}\n")),
+        }
+    }
+    match render_tray(&g, &dir.join("14-tray-glyph.png")) {
+        Ok(()) => log.push_str("14-tray-glyph: ok\n"),
+        Err(e) => log.push_str(&format!("14-tray-glyph: {e}\n")),
+    }
+    let _ = std::fs::write(dir.join("shots.txt"), log);
+}

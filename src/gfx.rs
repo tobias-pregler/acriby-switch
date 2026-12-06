@@ -1,0 +1,659 @@
+//! Direct2D + DirectWrite drawing helpers, the Geist font and the theme palette.
+//! Also the tray glyph and the GDI copy of Geist for the text boxes.
+
+use windows::core::{w, Interface, HSTRING};
+use windows::Win32::Foundation::{HANDLE, HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+use windows_numerics::Vector2;
+
+static GEIST: &[u8] = include_bytes!("../assets/Geist-Variable.woff2");
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgb(pub u32);
+
+impl Rgb {
+    pub fn f(self, a: f32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: ((self.0 >> 16) & 0xFF) as f32 / 255.0,
+            g: ((self.0 >> 8) & 0xFF) as f32 / 255.0,
+            b: (self.0 & 0xFF) as f32 / 255.0,
+            a,
+        }
+    }
+
+    fn lum(self) -> f32 {
+        let c = |v: u32| {
+            let s = v as f32 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * c((self.0 >> 16) & 0xFF) + 0.7152 * c((self.0 >> 8) & 0xFF) + 0.0722 * c(self.0 & 0xFF)
+    }
+
+    pub fn mix(self, other: Rgb, t: f32) -> Rgb {
+        let ch =
+            |s: u32| -> (f32, f32, f32) { (((s >> 16) & 0xFF) as f32, ((s >> 8) & 0xFF) as f32, (s & 0xFF) as f32) };
+        let (a, b) = (ch(self.0), ch(other.0));
+        let m = |x: f32, y: f32| (x + (y - x) * t).round().clamp(0.0, 255.0) as u32;
+        Rgb((m(a.0, b.0) << 16) | (m(a.1, b.1) << 8) | m(a.2, b.2))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    pub dark: bool,
+    pub bg: Rgb,
+    /// Recessed track behind segmented controls, steppers and buttons.
+    pub track: Rgb,
+    /// The selected pill sitting on a track.
+    pub raised: Rgb,
+    pub hover: Rgb,
+    /// Switch track when off.
+    pub off: Rgb,
+    pub line: Rgb,
+    pub text: Rgb,
+    pub muted: Rgb,
+    pub faint: Rgb,
+    pub accent: Rgb,
+    /// The accent as text: moved towards white (dark) or black (light) until it reads at 4.5:1.
+    pub accent_text: Rgb,
+    pub bad: Rgb,
+    /// The strip along the panel's foot ("Then open").
+    pub footer: Rgb,
+    /// The dot beside the account last signed in to.
+    pub live: Rgb,
+    /// Opacity of the soft shadow under raised pills and switch knobs.
+    pub shadow: f32,
+}
+
+impl Theme {
+    pub fn new(dark: bool, accent: Rgb) -> Theme {
+        // Keep the system accent but make sure it stands out on the panel background.
+        let accent = if dark && accent.lum() < 0.12 {
+            accent.mix(Rgb(0xFFFFFF), 0.35)
+        } else if !dark && accent.lum() > 0.45 {
+            accent.mix(Rgb(0x000000), 0.35)
+        } else {
+            accent
+        };
+        let readable = |bg: Rgb| {
+            let toward = if dark { Rgb(0xFFFFFF) } else { Rgb(0x000000) };
+            let contrast = |c: Rgb| {
+                let (a, b) = (c.lum() + 0.05, bg.lum() + 0.05);
+                a.max(b) / a.min(b)
+            };
+            (0..=10).map(|i| accent.mix(toward, i as f32 * 0.08)).find(|c| contrast(*c) >= 4.5).unwrap_or(toward)
+        };
+        if dark {
+            Theme {
+                dark,
+                accent_text: readable(Rgb(0x111113)),
+                bg: Rgb(0x111113),
+                track: Rgb(0x1C1C1F),
+                raised: Rgb(0x2E2E33),
+                hover: Rgb(0x27272A),
+                off: Rgb(0x3F3F46),
+                line: Rgb(0x27272A),
+                text: Rgb(0xFAFAFA),
+                muted: Rgb(0xA1A1AA),
+                // Quiet but still 4.5:1 on the background, for small labels.
+                faint: Rgb(0x84848D),
+                accent,
+                bad: Rgb(0xFF8A80),
+                footer: Rgb(0x0C0C0E),
+                live: Rgb(0x4ADE80),
+                shadow: 0.35,
+            }
+        } else {
+            Theme {
+                dark,
+                accent_text: readable(Rgb(0xF9F9FA)),
+                bg: Rgb(0xF9F9FA),
+                track: Rgb(0xECECEF),
+                raised: Rgb(0xFFFFFF),
+                hover: Rgb(0xE3E3E7),
+                off: Rgb(0xD4D4D8),
+                line: Rgb(0xE4E4E7),
+                text: Rgb(0x18181B),
+                muted: Rgb(0x52525B),
+                faint: Rgb(0x71717A),
+                accent,
+                bad: Rgb(0xC42B1C),
+                footer: Rgb(0xF1F1F3),
+                live: Rgb(0x16A34A),
+                shadow: 0.14,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Font {
+    Body,
+    BodyMedium,
+    Small,
+    Label,
+    Tiny,
+}
+
+impl Font {
+    fn spec(self) -> (f32, DWRITE_FONT_WEIGHT) {
+        match self {
+            Font::Body => (13.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Font::BodyMedium => (13.0, DWRITE_FONT_WEIGHT_MEDIUM),
+            Font::Small => (12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Font::Label => (12.0, DWRITE_FONT_WEIGHT_MEDIUM),
+            Font::Tiny => (11.5, DWRITE_FONT_WEIGHT_NORMAL),
+        }
+    }
+    const ALL: [Font; 5] = [Font::Body, Font::BodyMedium, Font::Small, Font::Label, Font::Tiny];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+pub struct Gfx {
+    pub d2d: ID2D1Factory,
+    pub dw: IDWriteFactory,
+    collection: Option<IDWriteFontCollection>,
+    family: HSTRING,
+    formats: Vec<IDWriteTextFormat>,
+    /// Round caps for chevrons and check marks.
+    round: ID2D1StrokeStyle,
+    /// Geist registered with GDI for the native text boxes (None: they use the system font).
+    gdi_geist: Option<HANDLE>,
+}
+
+impl Drop for Gfx {
+    fn drop(&mut self) {
+        if let Some(h) = self.gdi_geist.take() {
+            unsafe {
+                let _ = RemoveFontMemResourceEx(h);
+            }
+        }
+    }
+}
+
+impl Gfx {
+    pub fn new() -> windows::core::Result<Gfx> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let (collection, ttf) = match load_geist(&dw) {
+                Some((c, t)) => (Some(c), t),
+                None => (None, Vec::new()),
+            };
+            let gdi_geist = (!ttf.is_empty())
+                .then(|| {
+                    let mut count = 0u32;
+                    let h = AddFontMemResourceEx(ttf.as_ptr() as *const _, ttf.len() as u32, None, &raw mut count);
+                    (!h.is_invalid() && count > 0).then_some(h)
+                })
+                .flatten();
+            let family =
+                if collection.is_some() { HSTRING::from("Geist") } else { HSTRING::from("Segoe UI Variable Text") };
+            let round = d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let mut g = Gfx { d2d, dw, collection, family, formats: Vec::new(), round, gdi_geist };
+            for f in Font::ALL {
+                let tf = g.make_format(f)?;
+                g.formats.push(tf);
+            }
+            Ok(g)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn uses_geist(&self) -> bool {
+        self.collection.is_some()
+    }
+
+    fn make_format(&self, f: Font) -> windows::core::Result<IDWriteTextFormat> {
+        let (size, weight) = f.spec();
+        unsafe {
+            let tf = self.dw.CreateTextFormat(
+                &self.family,
+                self.collection.as_ref(),
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )?;
+            tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            Ok(tf)
+        }
+    }
+
+    pub fn format(&self, f: Font) -> &IDWriteTextFormat {
+        // Built in `Font::ALL` order, which is the declaration order.
+        &self.formats[f as usize]
+    }
+
+    pub fn target(&self, hwnd: HWND, w: u32, h: u32, dpi: f32) -> windows::core::Result<ID2D1HwndRenderTarget> {
+        unsafe {
+            // Software rendering: the panel is small, and it avoids holding a GPU device (tens of MB).
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                ..Default::default()
+            };
+            let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U { width: w, height: h },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            let rt = self.d2d.CreateHwndRenderTarget(&props, &hp)?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            Ok(rt)
+        }
+    }
+
+    /// Off-screen software target over a WIC bitmap (screenshots and layout tests). Needs COM.
+    #[cfg(any(test, debug_assertions))]
+    pub fn bitmap_target(
+        &self,
+        w: u32,
+        h: u32,
+        scale: f32,
+    ) -> windows::core::Result<(windows::Win32::Graphics::Imaging::IWICBitmap, ID2D1RenderTarget)> {
+        use windows::Win32::Graphics::Imaging::*;
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let bmp = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0 * scale,
+                dpiY: 96.0 * scale,
+                ..Default::default()
+            };
+            let rt = self.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            Ok((bmp, rt))
+        }
+    }
+
+    /// Lays out `text` in a `w` x `h` box. Measuring and drawing both use this,
+    /// so the window is sized to exactly what is drawn.
+    fn layout(&self, text: &str, font: Font, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe { self.dw.CreateTextLayout(&wide, self.format(font), w, h).ok() }
+    }
+
+    /// Width and height of `text` wrapped to `width` in this font.
+    pub fn measure(&self, text: &str, font: Font, width: f32) -> (f32, f32) {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        match self.layout(text, font, width, 10_000.0) {
+            Some(l) if unsafe { l.GetMetrics(&mut m) }.is_ok() => (m.widthIncludingTrailingWhitespace, m.height),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// Height and baseline (from the line's top) of one line in this font, to put text of two sizes
+    /// on a shared baseline.
+    pub fn line_box(&self, font: Font) -> (f32, f32) {
+        let mut m = [DWRITE_LINE_METRICS::default()];
+        let mut n = 0;
+        match self.layout("Ag", font, 1000.0, 1000.0) {
+            Some(l) if unsafe { l.GetLineMetrics(Some(&mut m), &mut n) }.is_ok() => (m[0].height, m[0].baseline),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// A GDI font of Geist (or the system UI font) `px` pixels tall, for the native text boxes. Grayscale
+    /// smoothing, like the Direct2D text around them (ClearType adds colour fringes on dark fields).
+    /// The caller deletes it.
+    pub fn gdi_font(&self, px: i32) -> HFONT {
+        let face = if self.gdi_geist.is_some() { "Geist" } else { "Segoe UI" };
+        let mut lf =
+            LOGFONTW { lfHeight: -px.max(1), lfWeight: 400, lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
+        for (d, s) in lf.lfFaceName.iter_mut().zip(face.encode_utf16()) {
+            *d = s;
+        }
+        unsafe { CreateFontIndirectW(&lf) }
+    }
+
+    /// The cycle glyph as a 32-bit tray icon, `size` pixels square, in `color`.
+    pub fn glyph_icon(&self, size: i32, color: Rgb) -> Option<HICON> {
+        self.icon_from(size, color, |rt, brush| self.draw_glyph(rt, brush, 0.0, 0.0, size as f32))
+    }
+
+    /// Draws the cycle glyph (two arcs with arrowheads chasing each other round a dot) in a `size` square at (`x`, `y`).
+    pub fn draw_glyph(&self, rt: &ID2D1RenderTarget, brush: &ID2D1Brush, x: f32, y: f32, size: f32) {
+        let k = size / 24.0;
+        if let Some((arcs, fills)) = cycle_glyph(&self.d2d, x, y, k) {
+            unsafe {
+                rt.DrawGeometry(&arcs, brush, CYCLE_STROKE * k, &self.round);
+                rt.FillGeometry(&fills, brush, None);
+            }
+        }
+    }
+
+    /// Runs `draw` on a transparent `size` x `size` software target and returns it as an icon.
+    fn icon_from(&self, size: i32, color: Rgb, draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1Brush)) -> Option<HICON> {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size,
+                    biHeight: -size,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let old = SelectObject(dc, bmp.into());
+            // Software: a hardware target would load the GPU driver (tens of MB, many threads).
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let mut ok = false;
+            if let Ok(rt) = self.d2d.CreateDCRenderTarget(&props) {
+                let rc = RECT { left: 0, top: 0, right: size, bottom: size };
+                if rt.BindDC(dc, &rc).is_ok() {
+                    rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    rt.BeginDraw();
+                    rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                    if let Ok(brush) = rt.CreateSolidColorBrush(&color.f(1.0), None) {
+                        draw(&rt, &brush);
+                    }
+                    ok = rt.EndDraw(None, None).is_ok();
+                }
+            }
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            if !ok {
+                let _ = DeleteObject(bmp.into());
+                return None;
+            }
+            let mask = CreateBitmap(size, size, 1, 1, None);
+            let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: bmp };
+            let icon = CreateIconIndirect(&info).ok();
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteObject(mask.into());
+            icon
+        }
+    }
+}
+
+/// Unpacks the embedded Geist WOFF2 and builds a private font collection from it.
+/// Also returns the unpacked TrueType bytes, which GDI needs for the text boxes.
+fn load_geist(dw: &IDWriteFactory) -> Option<(IDWriteFontCollection, Vec<u8>)> {
+    unsafe {
+        let f5: IDWriteFactory5 = dw.cast().ok()?;
+        let stream =
+            f5.UnpackFontFile(DWRITE_CONTAINER_TYPE_WOFF2, GEIST.as_ptr() as *const _, GEIST.len() as u32).ok()?;
+        let size = stream.GetFileSize().ok()?;
+        let mut frag = std::ptr::null_mut();
+        let mut ctx = std::ptr::null_mut();
+        stream.ReadFileFragment(&mut frag, 0, size, &mut ctx).ok()?;
+        // The loader copies the bytes, so the fragment can be released right after.
+        let data = std::slice::from_raw_parts(frag as *const u8, size as usize).to_vec();
+        stream.ReleaseFileFragment(ctx);
+        let loader = f5.CreateInMemoryFontFileLoader().ok()?;
+        f5.RegisterFontFileLoader(&loader).ok()?;
+        let file =
+            loader.CreateInMemoryFontFileReference(&f5, data.as_ptr() as *const _, data.len() as u32, None).ok()?;
+        let builder = f5.CreateFontSetBuilder().ok()?;
+        builder.AddFontFile(&file).ok()?;
+        let set = builder.CreateFontSet().ok()?;
+        let coll = f5.CreateFontCollectionFromFontSet(&set).ok()?;
+        Some((coll.cast().ok()?, data))
+    }
+}
+
+// The cycle glyph on a 24-unit grid: two arcs chasing each other round a dot. scripts/make-icon.ps1
+// draws the same shape for the app icon.
+// Radius 7.5 and stroke 3 put the ring's edges on whole pixels at 16 and 24 px.
+const CYCLE_RADIUS: f32 = 7.5;
+const CYCLE_STROKE: f32 = 3.0;
+const CYCLE_DOT: f32 = 3.0;
+/// Each arc starts at one of these angles (degrees, clockwise from 3 o'clock) and runs this far.
+const CYCLE_STARTS: [f32; 2] = [200.0, 20.0];
+const CYCLE_SWEEP: f32 = 110.0;
+/// Arrowhead: its tip this far ahead of the arc's end, half as wide as this, its base this far back.
+const CYCLE_HEAD_LENGTH: f32 = 4.2;
+const CYCLE_HEAD_HALF: f32 = 3.9;
+const CYCLE_HEAD_BACK: f32 = 0.2;
+
+/// The glyph's two arcs (to stroke) and its arrowheads and centre dot (to fill).
+fn cycle_glyph(d2d: &ID2D1Factory, x: f32, y: f32, k: f32) -> Option<(ID2D1PathGeometry, ID2D1PathGeometry)> {
+    let p = |px: f32, py: f32| Vector2 { X: x + px * k, Y: y + py * k };
+    let on = |deg: f32, r: f32| {
+        let t = deg.to_radians();
+        (12.0 + r * t.cos(), 12.0 + r * t.sin())
+    };
+    let arc = |to: Vector2, r: f32| D2D1_ARC_SEGMENT {
+        point: to,
+        size: D2D_SIZE_F { width: r * k, height: r * k },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    };
+    unsafe {
+        let arcs = d2d.CreatePathGeometry().ok()?;
+        let sink = arcs.Open().ok()?;
+        for start in CYCLE_STARTS {
+            let (sx, sy) = on(start, CYCLE_RADIUS);
+            let (ex, ey) = on(start + CYCLE_SWEEP, CYCLE_RADIUS);
+            sink.BeginFigure(p(sx, sy), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&arc(p(ex, ey), CYCLE_RADIUS));
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+        sink.Close().ok()?;
+
+        let fills = d2d.CreatePathGeometry().ok()?;
+        let sink = fills.Open().ok()?;
+        // Arrowheads at the end of each arc, pointing along it.
+        for start in CYCLE_STARTS {
+            let end = start + CYCLE_SWEEP;
+            let (ex, ey) = on(end, CYCLE_RADIUS);
+            let t = end.to_radians();
+            let (tx, ty) = (-t.sin(), t.cos());
+            let (nx, ny) = (t.cos(), t.sin());
+            let (l, w, b) = (CYCLE_HEAD_LENGTH, CYCLE_HEAD_HALF, CYCLE_HEAD_BACK);
+            sink.BeginFigure(p(ex + tx * l, ey + ty * l), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(p(ex + nx * w - tx * b, ey + ny * w - ty * b));
+            sink.AddLine(p(ex - nx * w - tx * b, ey - ny * w - ty * b));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        // Centre dot, as two half circles.
+        sink.BeginFigure(p(12.0 - CYCLE_DOT, 12.0), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddArc(&arc(p(12.0 + CYCLE_DOT, 12.0), CYCLE_DOT));
+        sink.AddArc(&arc(p(12.0 - CYCLE_DOT, 12.0), CYCLE_DOT));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close().ok()?;
+        Some((arcs, fills))
+    }
+}
+
+/// Small drawing context passed around while painting one frame.
+pub struct Paint<'a> {
+    pub rt: &'a ID2D1RenderTarget,
+    pub g: &'a Gfx,
+    brush: ID2D1SolidColorBrush,
+}
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+impl<'a> Paint<'a> {
+    pub fn new(rt: &'a ID2D1RenderTarget, g: &'a Gfx) -> windows::core::Result<Paint<'a>> {
+        let brush = unsafe { rt.CreateSolidColorBrush(&Rgb(0).f(1.0), None)? };
+        Ok(Paint { rt, g, brush })
+    }
+
+    fn color(&self, c: Rgb, a: f32) -> &ID2D1SolidColorBrush {
+        unsafe { self.brush.SetColor(&c.f(a)) };
+        &self.brush
+    }
+
+    /// The cycle glyph in a `size` square at (`x`, `y`), as the tray draws it.
+    #[cfg(debug_assertions)]
+    pub fn glyph(&self, x: f32, y: f32, size: f32, c: Rgb) {
+        let brush: ID2D1Brush = self.color(c, 1.0).clone().into();
+        self.g.draw_glyph(self.rt, &brush, x, y, size);
+    }
+
+    pub fn fill(&self, r: D2D_RECT_F, radius: f32, c: Rgb, a: f32) {
+        unsafe {
+            if radius > 0.0 {
+                let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
+                self.rt.FillRoundedRectangle(&rr, self.color(c, a));
+            } else {
+                self.rt.FillRectangle(&r, self.color(c, a));
+            }
+        }
+    }
+
+    pub fn stroke(&self, r: D2D_RECT_F, radius: f32, c: Rgb, a: f32, width: f32) {
+        unsafe {
+            let inset = width / 2.0;
+            let r = D2D_RECT_F {
+                left: r.left + inset,
+                top: r.top + inset,
+                right: r.right - inset,
+                bottom: r.bottom - inset,
+            };
+            let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
+            self.rt.DrawRoundedRectangle(&rr, self.color(c, a), width, None);
+        }
+    }
+
+    pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, c: Rgb, width: f32) {
+        unsafe {
+            self.rt.DrawLine(Vector2 { X: x1, Y: y1 }, Vector2 { X: x2, Y: y2 }, self.color(c, 1.0), width, None);
+        }
+    }
+
+    pub fn circle(&self, cx: f32, cy: f32, r: f32, c: Rgb, a: f32) {
+        unsafe {
+            let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
+            self.rt.FillEllipse(&e, self.color(c, a));
+        }
+    }
+
+    /// Soft shadow under a raised shape: a few widening, fading rounded rects, offset down 1 DIP.
+    pub fn shadow(&self, r: D2D_RECT_F, radius: f32, strength: f32) {
+        for (grow, a) in [(1.5, 0.25), (0.75, 0.45), (0.0, 0.7)] {
+            let s = D2D_RECT_F {
+                left: r.left - grow,
+                top: r.top - grow + 1.0,
+                right: r.right + grow,
+                bottom: r.bottom + grow + 1.0,
+            };
+            self.fill(s, radius + grow, Rgb(0), a * strength);
+        }
+    }
+
+    /// Open polyline with round caps and joins (chevrons, check marks).
+    pub fn polyline(&self, pts: &[(f32, f32)], c: Rgb, width: f32) {
+        unsafe {
+            let brush = self.color(c, 1.0);
+            for w in pts.windows(2) {
+                self.rt.DrawLine(
+                    Vector2 { X: w[0].0, Y: w[0].1 },
+                    Vector2 { X: w[1].0, Y: w[1].1 },
+                    brush,
+                    width,
+                    &self.g.round,
+                );
+            }
+        }
+    }
+
+    /// Draws text in a box. Vertical centring is used for single-line labels.
+    pub fn text(&self, s: &str, font: Font, r: D2D_RECT_F, c: Rgb, align: Align, vcenter: bool) {
+        let Some(layout) = self.g.layout(s, font, r.right - r.left, r.bottom - r.top) else { return };
+        unsafe {
+            let _ = layout.SetTextAlignment(match align {
+                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            });
+            let _ = layout.SetParagraphAlignment(if vcenter {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            });
+            self.rt.DrawTextLayout(
+                Vector2 { X: r.left, Y: r.top },
+                &layout,
+                self.color(c, 1.0),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    }
+}
+
+impl Paint<'_> {
+    /// One vertically centred line in a box, cut short with an ellipsis when it doesn't fit.
+    pub fn text_line(&self, s: &str, font: Font, r: D2D_RECT_F, c: Rgb, align: Align) {
+        let Some(layout) = self.g.layout(s, font, (r.right - r.left).max(1.0), r.bottom - r.top) else { return };
+        unsafe {
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if let Ok(sign) = self.g.dw.CreateEllipsisTrimmingSign(self.g.format(font)) {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = layout.SetTrimming(&trim, &sign);
+            }
+            let _ = layout.SetTextAlignment(match align {
+                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            });
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            self.rt.DrawTextLayout(
+                Vector2 { X: r.left, Y: r.top },
+                &layout,
+                self.color(c, 1.0),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    }
+}

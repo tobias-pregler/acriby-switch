@@ -1,0 +1,38 @@
+<!doctype html>
+<!-- Stand-in for the Riot Client sign-in form, used by `asctl standin`. It copies what
+     Acriby Switch relies on (ids, a masked password box, "Stay signed in" ticked, a sign-in
+     button with class icon-button that stays disabled until both boxes have input events) and
+     reports what it received in the read-only #result box. Opening it with ?plain shows the
+     password box as plain text, which Acriby Switch must refuse to fill. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Acriby Switch stand-in</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 24px; width: 300px; }
+  input:not([type=checkbox]) { display: block; width: 100%; margin: 4px 0 12px; padding: 8px; box-sizing: border-box; }
+</style>
+</head>
+<body>
+  <label>USERNAME <input id="username" autocomplete="off"></label>
+  <label>PASSWORD <input id="password" type="password" autocomplete="off"></label>
+  <label><input id="remember-me" type="checkbox" checked> Stay signed in</label>
+  <p><button class="button icon-button disable-shadow" aria-label="" disabled>&rarr;</button></p>
+  <input id="result" readonly value="waiting">
+<script>
+  const u = document.getElementById('username');
+  const p = document.getElementById('password');
+  const r = document.getElementById('remember-me');
+  const b = document.querySelector('button');
+  const out = document.getElementById('result');
+  if (location.search.includes('plain')) p.type = 'text';
+  // Like the real client, only input events (not the value alone) enable the button.
+  let seenU = '', seenP = '';
+  u.addEventListener('input', () => { seenU = u.value; b.disabled = !(seenU && seenP); });
+  p.addEventListener('input', () => { seenP = p.value; b.disabled = !(seenU && seenP); });
+  b.addEventListener('click', () => {
+    out.value = 'submitted|' + seenU + '|' + seenP + '|remember=' + r.checked;
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+// Icon and manifest, plus the version information build.rs writes from Cargo.toml's version.
+// Compiled by build.rs with rc.exe from the Windows SDK.
+#include "version.rc"
+1 ICON "acriby-switch.ico"
+1 24 "app.manifest"
